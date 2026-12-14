@@ -26,10 +26,13 @@ export interface HudState {
   notice: string | null;
   tool: ToolId;
   tier: number;
+  maxUnlockedTier: number;
+  townLevel: number;
   activeVehicles: number;
   completedTrips: number;
   failedTrips: number;
   congestion: number;
+  graphics: 'low' | 'medium' | 'high';
 }
 
 export interface SelectionInfo {
@@ -72,6 +75,7 @@ export interface UIHandlers {
   onExport: () => void;
   onImport: () => void;
   onResetSave: () => void;
+  onSetGraphics: (g: 'low' | 'medium' | 'high') => void;
 }
 
 export class UIManager {
@@ -82,6 +86,7 @@ export class UIManager {
   private selection: SelectionInfo | null = null;
   private screen: 'menu' | 'game' = 'menu';
   private toastTimer: number | null = null;
+  private graphics: 'low' | 'medium' | 'high' = 'medium';
 
   constructor(root: HTMLElement, handlers: UIHandlers, initialMenu: MenuState) {
     this.root = root;
@@ -101,6 +106,11 @@ export class UIManager {
   getScreen(): 'menu' | 'game' {
     return this.screen;
   }
+
+  setGraphics(g: 'low' | 'medium' | 'high'): void {
+    this.graphics = g;
+  }
+  getGraphics(): 'low' | 'medium' | 'high' { return this.graphics; }
 
   updateMenuState(patch: Partial<MenuState>): void {
     this.menuState = { ...this.menuState, ...patch };
@@ -205,6 +215,19 @@ export class UIManager {
             <p class="seed-hint">Same seed + same settings = same map.</p>
           </div>
 
+          <div class="menu-section">
+            <div class="section-head">
+              <span class="section-num">4</span>
+              <h2>Graphics</h2>
+            </div>
+            <div class="pill-row" id="graphics-row">
+              <button class="pill ${this.graphics === 'low' ? 'selected' : ''}" data-action="set-graphics" data-graphics="low" type="button">Low</button>
+              <button class="pill ${this.graphics === 'medium' ? 'selected' : ''}" data-action="set-graphics" data-graphics="medium" type="button">Medium</button>
+              <button class="pill ${this.graphics === 'high' ? 'selected' : ''}" data-action="set-graphics" data-graphics="high" type="button">High</button>
+            </div>
+            <p class="difficulty-note">Lower graphics improves performance on weaker devices.</p>
+          </div>
+
           <div class="menu-actions">
             <button class="btn btn-primary" data-action="new-game" type="button">
               <span class="btn-icon" aria-hidden="true">▶</span> New Game
@@ -217,7 +240,7 @@ export class UIManager {
             <button class="btn btn-secondary btn-small" data-action="import-save" type="button">Import Save</button>
             <button class="btn btn-secondary btn-small" data-action="reset-save" type="button" ${hasSave ? '' : 'disabled'}>Reset Save</button>
           </div>
-          <p class="menu-footnote">Desktop-first. Mouse/keyboard supported. Touch controls are basic in this build. Autosave is local to this browser.</p>
+          <p class="menu-footnote">Tip: pick Multimodal to get roads + rail + ships. Roads auto-connect when placed next to each other. Autosave is local to this browser.</p>
         </div>
         <div class="menu-vignette"></div>
       </div>
@@ -256,13 +279,25 @@ export class UIManager {
     });
     this.root.querySelector('[data-action="import-save"]')?.addEventListener('click', () => this.handlers.onImport());
     this.root.querySelector('[data-action="reset-save"]')?.addEventListener('click', () => this.handlers.onResetSave());
+    this.root.querySelectorAll<HTMLElement>('[data-action="set-graphics"]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const g = el.dataset.graphics as 'low' | 'medium' | 'high';
+        if (g) {
+          this.graphics = g;
+          this.handlers.onSetGraphics(g);
+          this.renderMenu();
+        }
+      });
+    });
   }
 
   private renderGameShell(): void {
     const tierButtons = ROAD_TIERS.map((t) => `
       <button class="tier-btn" data-action="set-tier" data-tier="${t.index}" title="${t.name} — $${t.buildCostPerTile}/tile, ${t.speedLimitKph}kph, ${t.lanes} lane(s)">
+        <span class="tier-swatch" style="background:${tierColor(t.index)}"></span>
         <span class="tier-num">${t.index + 1}</span>
         <span class="tier-name">${t.shortName}</span>
+        <span class="tier-lock" aria-hidden="true">🔒</span>
       </button>
     `).join('');
 
@@ -283,7 +318,7 @@ export class UIManager {
         <header class="hud-top">
           <div class="hud-brand">
             <button class="hud-brand-btn" data-action="back-menu" title="Back to main menu" aria-label="Back to main menu">
-              <span class="hud-logo">RB</span>
+              <span class="hud-logo">← Menu</span>
             </button>
             <div class="hud-brand-text">
               <span class="hud-title">ROUTEBOUND</span>
@@ -293,6 +328,7 @@ export class UIManager {
 
           <div class="hud-stats">
             <div class="stat-pill" title="Treasury"><span class="stat-icon">💰</span><span class="stat-value" id="hud-money">$0</span></div>
+            <div class="stat-pill" title="Town level (grows with deliveries)"><span class="stat-icon">⭐</span><span class="stat-value" id="hud-level">Lv 1</span></div>
             <div class="stat-pill" title="Buildings"><span class="stat-icon">🏘️</span><span class="stat-value" id="hud-buildings">0</span></div>
             <div class="stat-pill" title="Population"><span class="stat-icon">👥</span><span class="stat-value" id="hud-pop">0</span></div>
             <div class="stat-pill" title="Completed trips"><span class="stat-icon">📦</span><span class="stat-value" id="hud-trips">0</span></div>
@@ -331,6 +367,7 @@ export class UIManager {
           </div>
           <div class="toolbar-status" id="toolbar-status">
             <span id="tool-hint">Inspect: click tiles or buildings.</span>
+            <span id="tool-status" class="tool-status"></span>
           </div>
         </div>
 
@@ -345,6 +382,7 @@ export class UIManager {
           </div>
           <div class="hud-actions">
             <button class="btn btn-secondary btn-small" data-action="expand-territory" id="btn-expand" title="Unlock more territory for a cost">Expand territory</button>
+            <button class="btn btn-secondary btn-small" data-action="cycle-graphics" id="btn-graphics" title="Change graphics quality">Graphics: Med</button>
             <button class="btn btn-secondary btn-small" data-action="save-game" title="Save game locally">Save</button>
             <button class="btn btn-secondary btn-small" data-action="export-save" title="Export save as JSON">Export</button>
             <button class="btn btn-secondary btn-small" data-action="import-save" title="Import save JSON">Import</button>
@@ -355,13 +393,14 @@ export class UIManager {
           <div class="help-card">
             <div class="help-head"><strong>How to play</strong><button class="btn btn-secondary btn-small" data-action="toggle-help">Close</button></div>
             <ul class="help-list">
-              <li><b>Goal:</b> Connect buildings with transport so trips complete and earn money.</li>
-              <li><b>Roads:</b> Select Build Road, pick a tier, then click/drag on land. Bridges/tunnels auto-apply on water/rock.</li>
-              <li><b>Traffic:</b> Use signals, signs, one-way, speed limit, and lane connectors to reduce congestion.</li>
-              <li><b>Rail (Multimodal):</b> Build track between stations, add signals/switches, and let trains run.</li>
-              <li><b>Sea (Multimodal):</b> Use Sea Route: click a harbour, click water waypoints, then click another harbour to finish.</li>
-              <li><b>Economy:</b> Deliveries pay only on successful arrival. Maintenance and expansion cost money.</li>
-              <li><b>Shortcuts:</b> Space pause, 1/2/3 speed, B build road, U upgrade, X demolish, I inspect, R reset camera, Q/E rotate.</li>
+              <li><b>Goal:</b> Connect buildings with roads so vehicles can deliver goods/passengers. Deliveries earn money.</li>
+              <li><b>Draw roads:</b> Pick <b>Build Road</b> + a road tier, then <b>click and drag</b> on land to draw. Roads auto-connect to nearby roads.</li>
+              <li><b>Why can't I build?</b> Locked/dark territory, water (use bridge by building on shallow water), steep rock/mountain (tunnel auto-applies), or not enough money. The game will show the reason.</li>
+              <li><b>Bridges/Tunnels:</b> Build Road on shallow water = bridge (costs more). Build on steep rock/mountain = tunnel (costs more).</li>
+              <li><b>Traffic controls:</b> Signals, Stop/Yield/No Entry, One-way, Speed limit, and Turns presets help reduce jams.</li>
+              <li><b>Multimodal mode:</b> You get roads + a starter <b>Central Station</b> (rail) and <b>Harbours</b> (sea). Build rail tracks to connect stations; use Sea Route to connect harbours with water waypoints.</li>
+              <li><b>Progression:</b> Complete deliveries to earn money and unlock higher road tiers. Expand territory when you need space.</li>
+              <li><b>Shortcuts:</b> Space pause, 1/2/3 speed, B build road, U upgrade, X demolish, I inspect, R reset camera, Q/E rotate, drag to draw roads.</li>
             </ul>
           </div>
         </div>
@@ -397,6 +436,14 @@ export class UIManager {
     this.root.querySelectorAll('[data-action="export-save"]').forEach(el => el.addEventListener('click', () => this.handlers.onExport()));
     this.root.querySelectorAll('[data-action="import-save"]').forEach(el => el.addEventListener('click', () => this.handlers.onImport()));
     this.root.querySelectorAll('[data-action="toggle-help"]').forEach(el => el.addEventListener('click', () => this.toggleHelp()));
+    this.root.querySelector('[data-action="cycle-graphics"]')?.addEventListener('click', () => {
+      const order: Array<'low'|'medium'|'high'> = ['low','medium','high'];
+      const idx = order.indexOf(this.graphics);
+      const next = order[(idx + 1) % order.length];
+      this.graphics = next;
+      this.handlers.onSetGraphics(next);
+      this.patchHud();
+    });
   }
 
   private patchHud(): void {
@@ -405,11 +452,14 @@ export class UIManager {
     const modeLabel = `${s.mode === 'road' ? 'Road Network' : 'Multimodal Network'} · ${capitalize(s.difficulty)} · Seed ${s.seedLabel}`;
     setText(this.root, '#hud-mode-label', modeLabel);
     setText(this.root, '#hud-money', `$${Math.floor(s.money).toLocaleString()}`);
+    setText(this.root, '#hud-level', `Lv ${s.townLevel}`);
     setText(this.root, '#hud-buildings', String(s.buildingCount));
     setText(this.root, '#hud-pop', String(s.population));
     setText(this.root, '#hud-trips', `${s.completedTrips} (${s.failedTrips} fail)`);
     setText(this.root, '#hud-congestion', `${Math.round(s.congestion * 100)}%`);
     setText(this.root, '#hud-time', formatSimTime(s.simTime));
+    const gBtn = this.root.querySelector<HTMLButtonElement>('#btn-graphics');
+    if (gBtn) gBtn.textContent = `Graphics: ${s.graphics === 'low' ? 'Low' : s.graphics === 'high' ? 'High' : 'Med'}`;
 
     const pauseBtn = this.root.querySelector<HTMLButtonElement>('#btn-pause');
     if (pauseBtn) {
@@ -434,19 +484,29 @@ export class UIManager {
       el.setAttribute('aria-pressed', String(active));
     });
     this.root.querySelectorAll<HTMLElement>('[data-action="set-tier"]').forEach((el) => {
-      const active = Number(el.dataset.tier) === s.tier;
+      const tier = Number(el.dataset.tier);
+      const active = tier === s.tier;
+      const locked = tier > s.maxUnlockedTier;
       el.classList.toggle('active', active);
+      el.classList.toggle('locked', locked);
       el.setAttribute('aria-pressed', String(active));
+      el.setAttribute('aria-disabled', String(locked));
+      (el as HTMLButtonElement).disabled = locked;
+      el.title = locked
+        ? `${ROAD_TIERS[tier]?.name ?? 'Road'} (LOCKED — complete more deliveries to unlock)`
+        : `${ROAD_TIERS[tier]?.name ?? 'Road'} — $${ROAD_TIERS[tier]?.buildCostPerTile ?? '?'}/tile, ${ROAD_TIERS[tier]?.speedLimitKph ?? '?'}kph, ${ROAD_TIERS[tier]?.lanes ?? '?'} lane(s)`;
     });
 
     const toolDef = TOOLS.find((t) => t.id === s.tool);
     const tierDef = ROAD_TIERS[s.tier];
     const hint = toolDef
       ? (s.tool === 'build_road' && tierDef
-          ? `Build: ${tierDef.name} ($${tierDef.buildCostPerTile}/tile, ${tierDef.speedLimitKph}kph, ${tierDef.lanes} lane${tierDef.lanes === 1 ? '' : 's'})`
+          ? `Build: ${tierDef.name} ($${tierDef.buildCostPerTile}/tile). Click or click+drag to draw roads. Roads auto-connect. Water=bridge, rock mountain=tunnel.`
           : toolDef.hint)
       : '';
     setText(this.root, '#tool-hint', hint);
+    const status = this.root.querySelector<HTMLElement>('#tool-status');
+    if (status) status.textContent = s.mode === 'multimodal' ? 'Multimodal: roads + rail + sea active' : 'Road mode';
 
     // Show tier section only when building/upgrading
     const tierSection = this.root.querySelector<HTMLElement>('#tier-section');
@@ -564,6 +624,11 @@ function escapeHtml(s: string): string {
 }
 function capitalize(s: string): string { return s.charAt(0).toUpperCase() + s.slice(1); }
 function formatTerrain(t: string): string { return t.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()); }
+function tierColor(tier: number): string {
+  const colors = ['#c7b28a','#9c9488','#7f8791','#6f7680','#525861','#3f454d','#2f7dbb','#1f4ea8'];
+  return colors[tier] ?? '#888';
+}
+
 function formatSimTime(simSeconds: number): string {
   const totalMinutes = Math.floor(simSeconds) + 6 * 60;
   const day = Math.floor(totalMinutes / (24 * 60)) + 1;

@@ -373,7 +373,7 @@ export function generateWorld(options: GenerateWorldOptions): WorldMap {
     for (let x = 0; x < width; x++) {
       const nx = x * cfg.noiseScale;
       const ny = y * cfg.noiseScale;
-      let e = noise.fbm2D(nx, ny, cfg.noiseOctaves, cfg.noisePersistence, cfg.noiseLacunarity);
+      let e = noise.fbm2D(nx, ny, Math.max(3, cfg.noiseOctaves - 1), cfg.noisePersistence, cfg.noiseLacunarity);
       // normalize roughly from [-1,1] to [0,1]
       e = e * 0.5 + 0.5;
 
@@ -381,18 +381,18 @@ export function generateWorld(options: GenerateWorldOptions): WorldMap {
       const dx = (x - cx) / maxDist;
       const dy = (y - cy) / maxDist;
       const dist = Math.sqrt(dx * dx + dy * dy); // 0 center .. ~1 corner
-      const falloff = Math.pow(dist, 1.35) * cfg.islandFalloff;
+      const falloff = Math.pow(dist, 1.25) * cfg.islandFalloff;
       e = clamp01(e - falloff);
 
       // carve some river/lake depressions using ridged noise (only in mid elevations)
-      const r = riverNoise.fbm2D(nx * 1.7 + 40, ny * 1.7 + 40, 4, 0.55, 2.0);
+      const r = riverNoise.fbm2D(nx * 1.4 + 40, ny * 1.4 + 40, 4, 0.55, 2.0);
       const ridge = 1 - Math.abs(r); // 0..1, 1 = ridge/valley line
-      const riverMask = Math.max(0, (ridge - 0.92) / 0.08); // narrow channels
-      if (e > cfg.waterLevel + 0.02 && e < 0.65) {
-        e = clamp01(e - riverMask * 0.12);
+      const riverMask = Math.max(0, (ridge - 0.935) / 0.065); // narrow channels
+      if (e > cfg.waterLevel + 0.03 && e < 0.62) {
+        e = clamp01(e - riverMask * 0.10);
       }
 
-      const moisture = moistureNoise.fbm2D(nx * 1.3 + 200, ny * 1.3 + 200, 4, 0.5, 2.0) * 0.5 + 0.5;
+      const moisture = moistureNoise.fbm2D(nx * 1.1 + 200, ny * 1.1 + 200, 4, 0.5, 2.0) * 0.5 + 0.5;
       const terrain = classifyTerrain(e, cfg.waterLevel, cfg.sandLevel, cfg.rockLevel, cfg.snowLevel, moisture);
       const waterDepth = e <= cfg.waterLevel ? (cfg.waterLevel - e) * cfg.maxElevation : 0;
       const elevation = e * cfg.maxElevation;
@@ -411,6 +411,45 @@ export function generateWorld(options: GenerateWorldOptions): WorldMap {
         buildingId: null,
         slope: 0,
       };
+    }
+  }
+
+  // Smooth pass: remove tiny isolated water/land speckles for cleaner lakes/coasts.
+  const smoothIters = 2;
+  for (let iter = 0; iter < smoothIters; iter++) {
+    const toWater: number[] = [];
+    const toLand: number[] = [];
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const idx = tileIndex(width, x, y);
+        const t = tiles[idx];
+        let waterN = 0;
+        let landN = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const n = tiles[tileIndex(width, x + dx, y + dy)];
+            if (n.waterDepth > 0) waterN++; else landN++;
+          }
+        }
+        if (t.waterDepth > 0 && waterN <= 2) toLand.push(idx);
+        if (t.waterDepth <= 0 && landN <= 2 && t.elevation < cfg.maxElevation * (cfg.waterLevel + 0.08)) toWater.push(idx);
+      }
+    }
+    for (const idx of toLand) {
+      const t = tiles[idx];
+      // lift slightly above water
+      const newE = (cfg.waterLevel + 0.02);
+      t.elevation = newE * cfg.maxElevation;
+      t.waterDepth = 0;
+      t.terrain = classifyTerrain(newE, cfg.waterLevel, cfg.sandLevel, cfg.rockLevel, cfg.snowLevel, 0.45);
+    }
+    for (const idx of toWater) {
+      const t = tiles[idx];
+      const newE = (cfg.waterLevel - 0.02);
+      t.elevation = newE * cfg.maxElevation;
+      t.waterDepth = (cfg.waterLevel - newE) * cfg.maxElevation;
+      t.terrain = classifyTerrain(newE, cfg.waterLevel, cfg.sandLevel, cfg.rockLevel, cfg.snowLevel, 0.45);
     }
   }
 

@@ -670,3 +670,68 @@ input { font: inherit; color: inherit; }
 .help-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
 .help-list { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.45; color: #dce3ea; }
 .help-list li { margin: 4px 0; }
+
+/* ---- overrides / fixes ---- */
+.hud-brand-btn {
+  min-width: 44px;
+  height: 42px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: #1f6f78;
+  color: #fffaf0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 10px rgba(31,111,120,0.2);
+  pointer-events: auto;
+  border: 2px solid rgba(255,255,255,0.2);
+  font-weight: 900;
+}
+.hud-brand-btn:hover { background: #185e66; }
+.hud-logo { font-weight: 900; font-size: 13px; letter-spacing: 0.01em; white-space: nowrap; }
+
+.tier-btn {
+  position: relative;
+}
+.tier-btn.locked {
+  opacity: 0.5 !important;
+  filter: grayscale(0.75);
+  background: #e7e1d6 !important;
+  border-color: #cfc5b0 !important;
+  color: #7a7a72 !important;
+}
+.tier-btn.locked .tier-name { text-decoration: line-through; text-decoration-color: rgba(24,50,58,0.35); }
+.tier-lock { display: none; font-size: 10px; line-height: 1; margin-left: 2px; }
+.tier-btn.locked .tier-lock { display: inline-flex; }
+.tier-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid rgba(0,0,0,0.2);
+  flex: 0 0 auto;
+  display: inline-block;
+}
+.tier-btn.active {
+  box-shadow: inset 0 0 0 1px #2a8a7a, 0 0 0 2px rgba(42,138,122,0.12);
+}
+
+.toolbar-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tool-status { font-size: 11px; color: #1f6f78; font-weight: 700; }
+
+.toast { line-height: 1.35; padding: 12px 18px; max-width: min(640px, calc(100vw - 48px)); }
+.toast[data-tone="warn"] { background: rgba(154, 92, 20, 0.95); }
+.toast[data-tone="good"] { background: rgba(31, 111, 78, 0.95); }
+
+.stat-pill .stat-icon { font-size: 13px; }
+
+.tool-btn .tool-icon { font-size: 16px; line-height: 1; }
+.tool-btn.active { box-shadow: inset 0 0 0 1px #2a8a7a, 0 0 0 2px rgba(42,138,122,0.10); }
+
+/* clearer locked territory hint in inspector */
+.status-bad { color: #c44b4b; font-weight: 700; }
+.status-warn { color: #b8771a; font-weight: 700; }
+.status-good { color: #2f8a5a; font-weight: 700; }

@@ -59,6 +59,9 @@ export class App {
   private autosaveAccum = 0;
   private running = false;
   private hasSave = false;
+  private graphics: 'low' | 'medium' | 'high' = 'medium';
+  private lastSpawnCheck = 0;
+  private lastTownLevelSeen = 1;
 
   private activeTool: ToolId = 'inspect';
   private selectedTier = 2; // paved local road default
@@ -108,6 +111,7 @@ export class App {
       onExport: () => { void this.handleExport(); },
       onImport: () => this.handleImport(),
       onResetSave: () => { void this.handleResetSave(); },
+      onSetGraphics: (g) => this.setGraphics(g),
     }, {
       mode: this.mode,
       difficulty: this.difficulty,
@@ -117,6 +121,13 @@ export class App {
   }
 
   start(): void {
+    // Load graphics setting
+    try {
+      const g = localStorage.getItem('routebound_graphics') as any;
+      if (g === 'low' || g === 'medium' || g === 'high') this.graphics = g;
+    } catch {}
+    this.renderer.setQuality(this.graphics);
+    this.ui.setGraphics(this.graphics);
     this.ui.mount();
     this.bindGlobalKeys();
     this.running = true;
@@ -146,6 +157,9 @@ export class App {
     this.clock.setPaused(true);
     this.clock.setSpeed(1);
     this.maintenanceAccum = 0;
+    this.autosaveAccum = 0;
+    this.lastSpawnCheck = 0;
+    this.lastTownLevelSeen = 1;
 
     // reset networks/sim
     this.roadNet.tiles.clear();
@@ -157,6 +171,8 @@ export class App {
 
     // tool defaults
     this.activeTool = 'inspect';
+    this.lastTownLevelSeen = this.getTownLevel();
+    this.lastSpawnCheck = 0;
     this.selectedTier = Math.min(2, diff.startingRoadTierUnlock);
 
     this.renderer.setMap(this.map);
@@ -171,7 +187,10 @@ export class App {
     this.ui.updateMenuState({ mode: this.mode, difficulty: this.difficulty, seed, hasSave: false });
     this.ui.setScreen('game');
     this.pushHud();
-    this.ui.showToast(`New ${this.mode === 'road' ? 'Road Network' : 'Multimodal'} map generated (${capitalize(this.difficulty)}).`, 'good');
+    const msg = this.mode === 'multimodal'
+      ? `New Multimodal map (${capitalize(this.difficulty)}). Starter Station + Harbours placed. Build roads, connect rail, and create sea routes.`
+      : `New Road Network map (${capitalize(this.difficulty)}). Click Build Road, pick a tier, then drag to draw roads.`;
+    this.ui.showToast(msg, 'good');
     this.showFirstRunTutorial();
     this.syncGameplayPlatformState();
     void this.autosave();
@@ -209,6 +228,14 @@ export class App {
     this.activeTool = tool;
     this.renderer.setDragPaintEnabled(tool === 'build_road' || tool === 'demolish' || tool === 'build_track' || tool === 'demolish_track');
     this.pushHud();
+  }
+
+  private setGraphics(g: 'low' | 'medium' | 'high'): void {
+    this.graphics = g;
+    this.renderer.setQuality(g);
+    this.ui.setGraphics(g);
+    try { localStorage.setItem('routebound_graphics', g); } catch {}
+    this.ui.showToast(`Graphics: ${g}.`, 'info');
   }
 
   private setTier(tier: number): void {
@@ -276,13 +303,13 @@ export class App {
 
     switch (tool) {
       case 'build_road':
-        this.applyBuildRoad(tile);
+        this.applyBuildRoad(tile, isDrag);
         break;
       case 'upgrade':
         if (!isDrag) this.applyUpgrade(tile);
         break;
       case 'demolish':
-        this.applyDemolish(tile);
+        this.applyDemolish(tile, isDrag);
         break;
       case 'one_way':
         if (!isDrag) this.applyOneWay(tile);
@@ -358,17 +385,17 @@ export class App {
     if (!this.map) return;
     const tier = this.selectedTier;
     if (!this.isTierUnlocked(tier)) {
-      this.ui.showToast(`Tier locked. Complete more deliveries to unlock ${getRoadTier(tier).name}.`, 'warn');
+      if (!isDrag) this.ui.showToast(`Tier locked. Complete more deliveries to unlock ${getRoadTier(tier).name}.`, 'warn');
       return;
     }
     const check = this.roadNet.canPlaceRoad(this.map, tile.x, tile.y, tier);
     if (!check.ok) {
-      // Don't spam toasts during drag
+      if (!isDrag) this.ui.showToast(check.reason ?? 'Cannot build road here.', 'warn');
       return;
     }
     const cost = check.cost ?? 0;
     if (this.money < cost) {
-      this.ui.showToast('Not enough money to build this road.', 'warn');
+      if (!isDrag) this.ui.showToast(`Not enough money ($${cost} needed).`, 'warn');
       return;
     }
     const res = this.roadNet.placeRoad(this.map, tile.x, tile.y, tier);
@@ -378,9 +405,14 @@ export class App {
       this.pushHud();
       this.selectTile(tile, this.getBuildingAtTile(tile));
       if (!isDrag) {
-        if (res.structure === 'bridge') this.ui.showToast(`Bridge built (-$${cost}).`, 'info');
-        if (res.structure === 'tunnel') this.ui.showToast(`Tunnel built (-$${cost}).`, 'info');
+        const conn = this.roadNet.connectionDirs(tile.x, tile.y).length;
+        const connNote = conn === 0 ? ' (not connected yet — connect to buildings/roads)' : conn >= 3 ? ' (junction)' : '';
+        if (res.structure === 'bridge') this.ui.showToast(`Bridge built (-$${cost})${connNote}.`, 'info');
+        else if (res.structure === 'tunnel') this.ui.showToast(`Tunnel built (-$${cost})${connNote}.`, 'info');
+        else this.ui.showToast(`Road built (-$${cost})${connNote}.`, conn === 0 ? 'warn' : 'good');
       }
+    } else if (!isDrag) {
+      this.ui.showToast(res.reason ?? 'Cannot build road here.', 'warn');
     }
   }
 
@@ -408,10 +440,13 @@ export class App {
     }
   }
 
-  private applyDemolish(tile: Tile): void {
+  private applyDemolish(tile: Tile, isDrag = false): void {
     if (!this.map) return;
     const road = this.roadNet.get(tile.x, tile.y);
-    if (!road) return;
+    if (!road) {
+      if (!isDrag) this.ui.showToast('No road here to demolish.', 'warn');
+      return;
+    }
     const res = this.roadNet.demolishRoad(this.map, tile.x, tile.y);
     if (res.ok) {
       const refund = Math.abs(res.cost ?? 0);
@@ -419,6 +454,7 @@ export class App {
       this.renderer.rebuildRoadMeshes();
       this.pushHud();
       this.selectTile(tile, this.getBuildingAtTile(tile));
+      if (!isDrag) this.ui.showToast(`Road removed (+$${refund} refund).`, 'info');
     }
   }
 
@@ -844,6 +880,8 @@ export class App {
     sh.totalEarned = payload.ships?.totalEarned ?? 0;
 
     this.activeTool = 'inspect';
+    this.lastTownLevelSeen = this.getTownLevel();
+    this.lastSpawnCheck = 0;
     this.renderer.setMap(this.map);
     this.renderer.setRoadNetwork(this.roadNet);
     this.renderer.setRailNetwork(this.railNet);
@@ -1013,6 +1051,9 @@ export class App {
       this.ships.tick(dt, this.map, this.seaNet);
     }
 
+    // Town growth: spawn buildings as level increases and over time (difficulty-scaled).
+    this.maybeGrowSettlement(dt);
+
     // Apply economy events
     const events = this.traffic.drainEvents();
     for (const ev of events) {
@@ -1033,6 +1074,9 @@ export class App {
     this.maintenanceAccum += dt;
     if (this.maintenanceAccum >= 30) {
       this.maintenanceAccum = 0;
+    this.autosaveAccum = 0;
+    this.lastSpawnCheck = 0;
+    this.lastTownLevelSeen = 1;
       const roadCount = this.roadNet.tiles.size;
       if (roadCount > 0) {
         const diff = getDifficulty(this.difficulty);
@@ -1046,6 +1090,177 @@ export class App {
     }
   }
 
+  private maybeGrowSettlement(dt: number): void {
+    if (!this.map) return;
+    const level = this.getTownLevel();
+    const diff = getDifficulty(this.difficulty);
+
+    // On level up, spawn a small batch.
+    if (level > this.lastTownLevelSeen) {
+      const levelsGained = level - this.lastTownLevelSeen;
+      this.lastTownLevelSeen = level;
+      const batch = Math.min(4, 1 + levelsGained + (diff.id === 'easy' ? 1 : 0));
+      let added = 0;
+      for (let i = 0; i < batch; i++) {
+        if (this.spawnRandomBuilding(true)) added++;
+      }
+      if (added > 0) {
+        this.renderer.rebuildMapVisualsKeepCamera();
+        this.renderer.rebuildRoadMeshes();
+        this.renderer.rebuildRailMeshes();
+        this.renderer.rebuildSeaMeshes();
+        this.ui.showToast(`Town leveled up to Lv ${level}! ${added} new building${added === 1 ? '' : 's'} appeared.`, 'good');
+      }
+    }
+
+    // Slow periodic growth based on difficulty.
+    this.lastSpawnCheck += dt;
+    const interval = diff.id === 'easy' ? 35 : diff.id === 'medium' ? 50 : 70;
+    if (this.lastSpawnCheck < interval) return;
+    this.lastSpawnCheck = 0;
+
+    // Cap buildings to keep performance reasonable.
+    const cap = 40 + level * 4;
+    if (this.map.buildings.length >= cap) return;
+
+    // Chance scaled by difficulty.
+    const chance = diff.id === 'easy' ? 0.55 : diff.id === 'medium' ? 0.4 : 0.28;
+    if (Math.random() > chance) return;
+    if (this.spawnRandomBuilding(false)) {
+      this.renderer.rebuildMapVisualsKeepCamera();
+      this.renderer.rebuildRoadMeshes();
+      this.renderer.rebuildRailMeshes();
+      this.renderer.rebuildSeaMeshes();
+    }
+  }
+
+  private spawnRandomBuilding(preferNearRoad: boolean): boolean {
+    if (!this.map) return false;
+    const map = this.map;
+    const kinds: Array<'residential'|'commercial'|'industrial'> = ['residential', 'residential', 'commercial', 'industrial'];
+    const kind = kinds[Math.floor(Math.random() * kinds.length)];
+    const w = kind === 'industrial' ? 3 : 2;
+    const h = 2;
+    const cx = (map.width - 1) / 2;
+    const cy = (map.height - 1) / 2;
+    const rMax = map.unlockedRadius;
+
+    // Gather candidate positions: prefer near existing roads
+    const candidates: {x:number;y:number;score:number}[] = [];
+    const attempts = 120;
+    for (let i = 0; i < attempts; i++) {
+      const x = Math.floor(Math.random() * (map.width - w - 2)) + 1;
+      const y = Math.floor(Math.random() * (map.height - h - 2)) + 1;
+      const dx = (x + w/2) - cx;
+      const dy = (y + h/2) - cy;
+      const dist = Math.sqrt(dx*dx + dy*dy);
+      if (dist > rMax - 1) continue;
+      if (!this.canPlaceBuildingFootprint(x, y, w, h)) continue;
+      let score = 1;
+      if (preferNearRoad) {
+        const nearRoad = this.hasRoadNearby(x, y, w, h, 6);
+        score += nearRoad ? 5 : 0;
+      } else {
+        score += this.hasRoadNearby(x, y, w, h, 8) ? 3 : 0.5;
+      }
+      // prefer not too close to edge of unlocked
+      score += Math.max(0, (rMax - dist) / rMax);
+      candidates.push({x,y,score});
+    }
+    if (candidates.length === 0) return false;
+    // weighted pick
+    candidates.sort((a,b) => b.score - a.score);
+    const top = candidates.slice(0, Math.min(10, candidates.length));
+    const pick = top[Math.floor(Math.random() * top.length)];
+
+    const id = `b_${map.nextBuildingId++}`;
+    const name = this.makeBuildingName(kind);
+    const access = this.pickAccessPointSimple(pick.x, pick.y, w, h);
+    const building: any = {
+      id, kind, name,
+      tileX: pick.x, tileY: pick.y, width: w, height: h,
+      rotation: Math.floor(Math.random() * 4),
+      accessTileX: access.x, accessTileY: access.y,
+      capacity: kind === 'industrial' ? 18 : kind === 'commercial' ? 14 : 10,
+      demandRate: kind === 'industrial' ? 1.2 : kind === 'commercial' ? 1.0 : 0.8,
+      storage: 0, overload: 0, active: true, level: 1,
+    };
+    map.buildings.push(building);
+    for (let dy = 0; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        const t = map.tiles[(pick.y + dy) * map.width + (pick.x + dx)];
+        if (t) t.buildingId = id;
+      }
+    }
+    return true;
+  }
+
+  private canPlaceBuildingFootprint(x: number, y: number, w: number, h: number): boolean {
+    if (!this.map) return false;
+    const map = this.map;
+    for (let dy = -1; dy < h + 1; dy++) {
+      for (let dx = -1; dx < w + 1; dx++) {
+        const tx = x + dx, ty = y + dy;
+        if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) return false;
+        const t = map.tiles[ty * map.width + tx];
+        const inside = dx >= 0 && dy >= 0 && dx < w && dy < h;
+        if (inside) {
+          if (!t.unlocked || t.waterDepth > 0 || t.roadId || t.railId || t.buildingId) return false;
+          if (!(t.terrain === 'grass' || t.terrain === 'forest' || t.terrain === 'sand')) return false;
+        } else {
+          if (t.buildingId) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private hasRoadNearby(x: number, y: number, w: number, h: number, radius: number): boolean {
+    if (!this.map) return false;
+    const map = this.map;
+    for (let dy = -radius; dy < h + radius; dy++) {
+      for (let dx = -radius; dx < w + radius; dx++) {
+        const tx = x + dx, ty = y + dy;
+        if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) continue;
+        if (map.tiles[ty * map.width + tx].roadId) return true;
+      }
+    }
+    return false;
+  }
+
+  private makeBuildingName(kind: 'residential'|'commercial'|'industrial'): string {
+    const names = {
+      residential: ['Pine Houses','Maple Row','Cedar Court','Willow Homes','Hillview Homes','Oak Terrace','Sunny Block','Birch View'],
+      commercial: ['Corner Market','Harbour Shops','Riverside Mall','Station Bazaar','Central Stores','Market Square','Plaza Kiosk'],
+      industrial: ['Brickworks','Timber Yard','Iron Depot','Freight Shed','Goods Plant','Cargo Works','Steel Yard'],
+    } as const;
+    const base = names[kind][Math.floor(Math.random() * names[kind].length)];
+    return `${base} ${Math.floor(Math.random() * 90 + 10)}`;
+  }
+
+  private pickAccessPointSimple(bx: number, by: number, bw: number, bh: number): {x:number;y:number} {
+    if (!this.map) return {x: bx, y: by + bh};
+    const map = this.map;
+    const candidates: {x:number;y:number}[] = [];
+    const edges = [] as {x:number;y:number}[];
+    for (let dx = 0; dx < bw; dx++) { edges.push({x: bx+dx, y: by-1}); edges.push({x: bx+dx, y: by+bh}); }
+    for (let dy = 0; dy < bh; dy++) { edges.push({x: bx-1, y: by+dy}); edges.push({x: bx+bw, y: by+dy}); }
+    for (const p of edges) {
+      if (p.x < 0 || p.y < 0 || p.x >= map.width || p.y >= map.height) continue;
+      const t = map.tiles[p.y * map.width + p.x];
+      if (t.waterDepth <= 0 && !t.buildingId) candidates.push(p);
+    }
+    return candidates[0] ?? {x: Math.min(map.width-1, bx + Math.floor(bw/2)), y: Math.min(map.height-1, by+bh)};
+  }
+
+  private getTownLevel(): number {
+    const deliveries = this.traffic.getCompletedTrips() + this.trains.getStats().completed + this.ships.getStats().completedDeliveries;
+    // Level grows with deliveries; difficulty affects pace slightly via thresholds.
+    const diff = getDifficulty(this.difficulty);
+    const base = diff.id === 'easy' ? 4 : diff.id === 'medium' ? 6 : 8;
+    return 1 + Math.floor(deliveries / base);
+  }
+
   private pushHud(): void {
     if (!this.map) return;
     const pop = this.map.buildings
@@ -1054,6 +1269,7 @@ export class App {
     const unlocked = this.map.tiles.filter((t) => t.unlocked).length;
     const total = this.map.tiles.length;
     const stats = this.traffic.getStats();
+    const townLevel = this.getTownLevel();
 
     const hud: HudState = {
       mode: this.mode,
@@ -1069,10 +1285,13 @@ export class App {
       notice: null,
       tool: this.activeTool,
       tier: this.selectedTier,
+      maxUnlockedTier: this.getMaxUnlockedTier(),
+      townLevel,
       activeVehicles: stats.activeVehicles,
       completedTrips: stats.completedTrips,
       failedTrips: stats.failedTrips,
       congestion: stats.congestion,
+      graphics: this.graphics,
     };
     this.ui.updateHud(hud);
   }

@@ -96,6 +96,8 @@ export class WorldRenderer {
   private disposed = false;
   private dragPaintEnabled = false;
   private lastPaintKey: string | null = null;
+  private lastDragTile: { x: number; y: number } | null = null;
+  private quality: 'low' | 'medium' | 'high' = 'medium';
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -146,7 +148,20 @@ export class WorldRenderer {
 
   setDragPaintEnabled(enabled: boolean): void {
     this.dragPaintEnabled = enabled;
+    if (!enabled) this.lastDragTile = null;
   }
+
+  setQuality(q: 'low' | 'medium' | 'high'): void {
+    this.quality = q;
+    const dpr = q === 'low' ? 1 : q === 'medium' ? Math.min(window.devicePixelRatio || 1, 1.5) : Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
+    if (this.scene.fog) {
+      this.scene.fog = q === 'low' ? null : new THREE.Fog(0xcfeef2, q === 'high' ? 180 : 150, q === 'high' ? 520 : 420);
+    }
+  }
+
+  getQuality(): 'low' | 'medium' | 'high' { return this.quality; }
 
   getCanvas(): HTMLCanvasElement {
     return this.renderer.domElement;
@@ -277,6 +292,8 @@ export class WorldRenderer {
       this.terrainMesh = null;
     }
     if (this.waterMesh) {
+      const shore = (this.waterMesh as any).userData?.shore as THREE.Mesh | undefined;
+      if (shore) { this.scene.remove(shore); shore.geometry.dispose(); (shore.material as THREE.Material).dispose(); }
       this.scene.remove(this.waterMesh);
       this.waterMesh.geometry.dispose();
       (this.waterMesh.material as THREE.Material).dispose();
@@ -351,10 +368,10 @@ export class WorldRenderer {
         const elevNorm = tile.elevation / 10;
         color.offsetHSL(0, 0, (elevNorm - 0.4) * 0.05);
 
-        // Darken locked territory
+        // Darken locked territory (clearly locked)
         if (!tile.unlocked) {
-          color.lerp(new THREE.Color(0x6f7f7d), 0.45);
-          color.multiplyScalar(0.85);
+          color.lerp(new THREE.Color(0x5a6a68), 0.62);
+          color.multiplyScalar(0.72);
         }
 
         // Slightly lighten sand near water
@@ -390,24 +407,35 @@ export class WorldRenderer {
     const geom = new THREE.PlaneGeometry(width * tileSize * 1.2, height * tileSize * 1.2);
     geom.rotateX(-Math.PI / 2);
     const mat = new THREE.MeshStandardMaterial({
-      color: 0x4aa6c4,
+      color: 0x3fa3c2,
       transparent: true,
-      opacity: 0.55,
-      roughness: 0.25,
-      metalness: 0.05,
+      opacity: 0.62,
+      roughness: 0.18,
+      metalness: 0.06,
       side: THREE.DoubleSide,
     });
     this.waterMesh = new THREE.Mesh(geom, mat);
     this.waterMesh.position.set((width * tileSize) / 2, waterY, (height * tileSize) / 2);
     this.waterMesh.name = 'water';
     this.scene.add(this.waterMesh);
+
+    // Soft shore tint plane just above water to make lakes feel cohesive
+    const shoreGeom = new THREE.PlaneGeometry(width * tileSize * 1.2, height * tileSize * 1.2);
+    shoreGeom.rotateX(-Math.PI / 2);
+    const shoreMat = new THREE.MeshBasicMaterial({ color: 0x8fd7ea, transparent: true, opacity: 0.10, side: THREE.DoubleSide, depthWrite: false });
+    const shore = new THREE.Mesh(shoreGeom, shoreMat);
+    shore.position.set((width * tileSize) / 2, waterY + 0.02, (height * tileSize) / 2);
+    shore.name = 'water-shore';
+    this.scene.add(shore);
+    // store as part of water mesh lifecycle by attaching
+    (this.waterMesh as any).userData.shore = shore;
   }
 
   private buildGridLines(map: WorldMap): void {
     // Draw faint boundary around unlocked area as a visual hint
     const { width, height, tileSize } = map;
     const points: number[] = [];
-    const y = 0.05;
+    const y = 0.08;
     // Outer border
     const w = width * tileSize;
     const h = height * tileSize;
@@ -416,9 +444,21 @@ export class WorldRenderer {
     points.push(w, y, h, 0, y, h);
     points.push(0, y, h, 0, y, 0);
 
+    // Unlocked territory boundary ring
+    const cx = (width * tileSize) / 2;
+    const cz = (height * tileSize) / 2;
+    const r = map.unlockedRadius * tileSize;
+    const segs = 96;
+    for (let i = 0; i < segs; i++) {
+      const a1 = (i / segs) * Math.PI * 2;
+      const a2 = ((i + 1) / segs) * Math.PI * 2;
+      points.push(cx + Math.cos(a1) * r, y, cz + Math.sin(a1) * r);
+      points.push(cx + Math.cos(a2) * r, y, cz + Math.sin(a2) * r);
+    }
+
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
-    const mat = new THREE.LineBasicMaterial({ color: 0x8fb5ad, transparent: true, opacity: 0.25 });
+    const mat = new THREE.LineBasicMaterial({ color: 0xf2d27a, transparent: true, opacity: 0.55 });
     this.gridLines = new THREE.LineSegments(geom, mat);
     this.scene.add(this.gridLines);
   }
@@ -624,33 +664,66 @@ export class WorldRenderer {
         this.roadGroup.add(p2);
       }
 
-      // Road surface
-      const roadW = ts * (0.55 + tier.lanes * 0.1);
-      const roadD = ts * 0.95;
-      const geom = new THREE.BoxGeometry(roadW, 0.08, roadD);
+      // Road surface (connection-aware so 4-way drawing is visible)
+      const connDirs = net.connectionDirs(road.x, road.y);
+      const hasN = connDirs.includes('N');
+      const hasS = connDirs.includes('S');
+      const hasE = connDirs.includes('E');
+      const hasW = connDirs.includes('W');
+      const roadW = ts * (0.52 + tier.lanes * 0.1);
       const surfaceColor = isTunnel ? 0x5a5f66 : isBridge ? 0x8a9096 : tier.color;
       const mat = new THREE.MeshStandardMaterial({ color: surfaceColor, roughness: 0.92, metalness: 0.02 });
-      const mesh = new THREE.Mesh(geom, mat);
-      mesh.position.set(x, y, z);
-      mesh.userData.roadTile = { x: road.x, y: road.y };
-      this.roadGroup.add(mesh);
 
-      // Edge lines for higher tiers
-      if (road.tier >= 2) {
-        const lineGeom = new THREE.BoxGeometry(roadW * 0.9, 0.09, 0.08);
-        const lineMat = new THREE.MeshStandardMaterial({ color: 0xe8e2d2, roughness: 0.8 });
-        const line = new THREE.Mesh(lineGeom, lineMat);
-        line.position.set(x, y + 0.01, z);
-        this.roadGroup.add(line);
+      // center
+      const centerGeom = new THREE.BoxGeometry(roadW, 0.08, roadW);
+      const center = new THREE.Mesh(centerGeom, mat);
+      center.position.set(x, y, z);
+      center.userData.roadTile = { x: road.x, y: road.y };
+      this.roadGroup.add(center);
+
+      const armLen = ts * 0.5;
+      const armThickness = roadW;
+      const addArm = (dir: 'N'|'S'|'E'|'W') => {
+        const horizontal = dir === 'E' || dir === 'W';
+        const len = armLen + 0.02;
+        const geom = new THREE.BoxGeometry(horizontal ? len : armThickness, 0.08, horizontal ? armThickness : len);
+        const arm = new THREE.Mesh(geom, mat);
+        const ox = dir === 'E' ? len/2 - 0.01 : dir === 'W' ? -(len/2 - 0.01) : 0;
+        const oz = dir === 'S' ? len/2 - 0.01 : dir === 'N' ? -(len/2 - 0.01) : 0;
+        arm.position.set(x + ox, y, z + oz);
+        arm.userData.roadTile = { x: road.x, y: road.y };
+        this.roadGroup.add(arm);
+      };
+      if (hasN) addArm('N');
+      if (hasS) addArm('S');
+      if (hasE) addArm('E');
+      if (hasW) addArm('W');
+      // no connections: show a small "endpoint" nub so it's visible
+      if (connDirs.length === 0) {
+        const nub = new THREE.Mesh(new THREE.BoxGeometry(roadW, 0.08, ts*0.7), mat);
+        nub.position.set(x, y, z);
+        this.roadGroup.add(nub);
       }
-      // Center dashed-ish marking for 2+ lane roads
-      if (tier.lanes >= 2) {
-        const dashGeom = new THREE.BoxGeometry(0.12, 0.095, ts * 0.35);
-        const dashMat = new THREE.MeshStandardMaterial({ color: 0xf3d36b, roughness: 0.7 });
-        const dash = new THREE.Mesh(dashGeom, dashMat);
-        dash.position.set(x, y + 0.015, z);
-        this.roadGroup.add(dash);
-      }
+
+      // Edge/center markings
+      const lineMat = new THREE.MeshStandardMaterial({ color: 0xe8e2d2, roughness: 0.8 });
+      const dashMat = new THREE.MeshStandardMaterial({ color: 0xf3d36b, roughness: 0.7 });
+      const drawMarkings = (horizontal: boolean) => {
+        if (road.tier >= 2) {
+          const g = new THREE.BoxGeometry(horizontal ? ts*0.7 : 0.08, 0.09, horizontal ? 0.08 : ts*0.7);
+          const l = new THREE.Mesh(g, lineMat);
+          l.position.set(x, y + 0.01, z);
+          this.roadGroup.add(l);
+        }
+        if (tier.lanes >= 2) {
+          const g = new THREE.BoxGeometry(horizontal ? ts*0.35 : 0.12, 0.095, horizontal ? 0.12 : ts*0.35);
+          const d = new THREE.Mesh(g, dashMat);
+          d.position.set(x, y + 0.015, z);
+          this.roadGroup.add(d);
+        }
+      };
+      if (hasE || hasW || (!hasN && !hasS)) drawMarkings(true);
+      if (hasN || hasS) drawMarkings(false);
 
       // Direction arrow for one-way
       if (road.mode === 'one_way' && road.oneWayDir) {
@@ -1112,12 +1185,14 @@ export class WorldRenderer {
     this.pointerDownX = e.clientX;
     this.pointerDownY = e.clientY;
     this.lastPaintKey = null;
+    this.lastDragTile = null;
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     // Immediate paint on click start for build tools
     if (this.dragPaintEnabled && e.button === 0 && !e.shiftKey) {
       const tile = this.pickTile(e);
       if (tile) {
         this.lastPaintKey = `${tile.x},${tile.y}`;
+        this.lastDragTile = { x: tile.x, y: tile.y };
         this.callbacks.onTileDrag?.(tile);
       }
     }
@@ -1135,13 +1210,25 @@ export class WorldRenderer {
         this.cam.yaw -= dx * 0.005;
         this.cam.pitch = Math.max(0.35, Math.min(1.25, this.cam.pitch + dy * 0.003));
       } else if (this.dragPaintEnabled && this.dragButton === 0) {
-        // Paint/drag place
+        // Paint/drag place with line interpolation (prevents gaps and makes straight lines).
         const tile = this.pickTile(e);
         if (tile) {
           const key = `${tile.x},${tile.y}`;
           if (key !== this.lastPaintKey) {
+            const from = this.lastDragTile;
             this.lastPaintKey = key;
-            this.callbacks.onTileDrag?.(tile);
+            this.lastDragTile = { x: tile.x, y: tile.y };
+            if (from) {
+              const steps = Math.max(Math.abs(tile.x - from.x), Math.abs(tile.y - from.y));
+              for (let i = 1; i <= steps; i++) {
+                const ix = Math.round(from.x + ((tile.x - from.x) * i) / steps);
+                const iy = Math.round(from.y + ((tile.y - from.y) * i) / steps);
+                const it = this.map ? this.map.tiles[iy * this.map.width + ix] : null;
+                if (it) this.callbacks.onTileDrag?.(it);
+              }
+            } else {
+              this.callbacks.onTileDrag?.(tile);
+            }
           }
         }
       } else {
